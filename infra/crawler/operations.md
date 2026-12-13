@@ -31,14 +31,16 @@ see [../deployment-and-queues.md](../deployment-and-queues.md).
 Both boxes must run the same code (a shared-schema migration hits both instantly). Summary —
 full detail + the incident that proves why in [../deployment-and-queues.md](../deployment-and-queues.md):
 
-1. Web box: pull code, `php artisan migrate --force`.
-2. Worker box: **rsync** code (it's a plain dir, not a git repo), `rm bootstrap/cache/*.php`,
-   `docker compose -f docker-compose.worker.yml up -d` (stop→start so `queue:work` reloads
-   classes).
-3. Web box: `sudo systemctl restart php8.3-fpm` (opcache `validate_timestamps=0` → reload is
-   NOT enough), then `php artisan queue:restart`.
-4. Verify: `grep -c crawl_site_id` on the worker's copy of `CrawlWebsitePagesJob.php`, and
-   dispatch one crawl → confirm the new `crawl_runs` row is `crawl_site_id`-keyed.
+> Rewritten 2026-12-13: boxes A and B are gone, everything runs on box D.
+
+1. `/var/www/ebq-dev`: commit + push; `/var/www/ebq`: `git pull`, `art migrate --force`.
+2. `art horizon:terminate` — the crawl/sync workers are long-lived and hold old classes.
+   No FPM restart (box D's opcache revalidates in ~2s) and no rsync (no worker box).
+3. Any **ephemeral fleet node** already running keeps its old bind-mounted copy; it is
+   rsynced from `HCLOUD_WEB_BOX_IP` only at boot, so either restart its containers or let
+   the node drain and be replaced.
+4. Verify: `art ebq:deploy-verify` (proves the code the *workers* run), then dispatch one
+   crawl → confirm the new `crawl_runs` row is `crawl_site_id`-keyed.
 
 ## Failure modes & fixes
 

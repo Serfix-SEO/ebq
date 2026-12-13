@@ -79,8 +79,7 @@ app(\App\Services\BacklinkFreshnessGate::class)->forget('example.com');
 
 ```bash
 echo 'KE_BACKLINKS_TTL_DAYS=7' >> /var/www/ebq/.env
-sudo systemctl reload php-fpm
-php artisan config:clear
+art config:cache   # prod runs a cached config; an .env edit alone changes nothing
 ```
 
 In Tinker:

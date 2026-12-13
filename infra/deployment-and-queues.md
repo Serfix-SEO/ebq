@@ -4,41 +4,48 @@
 > (hardware, OS, exact configs, ports, integrations, risks) see
 > [server-deployment.md](./server-deployment.md).
 
-## Topology — two boxes, one database, one Redis
+## Topology — one box (since 2026-12-13)
 
 ```
-        ┌──────────────────────────┐        ┌──────────────────────────┐
-        │  WEB BOX (this host)      │        │  WORKER BOX (separate)   │
-        │  10.0.0.2                 │        │  10.0.0.3 (Docker php8.3) │
-        │                          │        │  docker-compose.worker.yml│
-        │  • PHP-FPM (the web app) │        │                          │
-        │  • supervisor queues:     │        │  • queue:work --queue=    │
-        │      interactive, default │        │      crawl, sync          │
-        │  • schedule:work (cron)   │        │    (heavy/long jobs)      │
-        └─────────────┬────────────┘        └─────────────┬────────────┘
-                      │   shared MariaDB `ebq` + shared Redis │
-                      └──────────────────────────────────────┘
+        ┌──────────────────────────────────────────────────────┐
+        │  BOX D — serfix-d, 49.12.86.167 (10.0.1.2 private)   │
+        │                                                      │
+        │  docker-compose.appstack.yml, network_mode: host      │
+        │    ebq-fpm-1        the web app (PHP 8.3)            │
+        │    ebq-horizon-1    every queue                      │
+        │    ebq-scheduler-1  schedule:work                    │
+        │    ebq-fleet-1      fleet/autoscaling jobs           │
+        │                                                      │
+        │  host: MariaDB 10.11 `ebq_v2` + Redis (127.0.0.1)     │
+        │  /var/www/ebq      live tree (bind-mounted)           │
+        │  /var/www/ebq-dev  working tree (edit/commit here)    │
+        └──────────────────────────────────────────────────────┘
+                     │ rsync at boot (code + worker .env)
+                     ▼
+        ephemeral Hetzner fleet nodes (crawl capacity, autoscaled)
 ```
 
-- **MariaDB 10.11 `ebq`** and **Redis** are shared by both boxes (the DB engine is
-  MariaDB, used via Laravel's `mysql` driver). No DB backups; binary logging off — data
-  loss is permanent. See the top of `CLAUDE.md`.
-- The web box's `.env` has `REDIS_HOST=127.0.0.1`; the worker box points its
-  `REDIS_HOST` at the web box (`10.0.0.2`) so both use the **same** Redis
-  (queues + cache).
+Boxes A (`10.0.0.2`), B (`10.0.0.3`) and the Firecrawl box (`10.0.0.4`) were deleted
+2026-12-13 — see the Knowledge changelog in [main.md](./main.md).
+
+- **MariaDB 10.11 `ebq_v2`** and **Redis** are on box D's host, reached at `127.0.0.1`
+  because every app container runs `network_mode: host` (the DB engine is MariaDB, used
+  via Laravel's `mysql` driver). One nightly local-only dump — see
+  [reference/backups.md](./reference/backups.md) and the top of `CLAUDE.md`.
 - Redis key prefix is `ebq-database-`; cache (locks) add `ebq-cache-`, so a unique
   lock key looks like
   `ebq-database-ebq-cache-laravel_unique_job:App\Jobs\CrawlWebsitePagesJob:crawl-site-8`.
 
-### Worker box concrete facts (verified)
+### Fleet-node facts (the former worker box's model, still in use)
 
-- Host `10.0.0.3` (`ubuntu-4gb-fsn1-3`). SSH from the web box with
-  `/root/.ssh/id_ed25519_worker` as `root` (dedicated deploy key — use this, do
-  **not** repurpose other services' credentials).
-- Its `/var/www/ebq` is a **plain copy, not a git repo** — code is pushed there by
-  **rsync from the web box**, not `git pull`.
-- Workers run as Docker containers from `docker-compose.worker.yml`:
-  `ebq-crawl-1..5` (5× `--queue=crawl`) + `ebq-sync-1` (`--queue=sync`), image
+Box B is gone, but **ephemeral fleet nodes** are provisioned the same way, so the
+facts below still govern them:
+
+- SSH with `/root/.ssh/id_ed25519_worker` as `root` (dedicated deploy key — use this,
+  do **not** repurpose other services' credentials).
+- A node's `/var/www/ebq` is a **plain copy, not a git repo** — code is rsynced from
+  `HCLOUD_WEB_BOX_IP` (now `10.0.1.2`, box D) at boot, not `git pull`.
+- Workers run as Docker containers from `docker-compose.worker.yml`, image
   `ebq-worker:8.3`.
 - **The containers bind-mount the host's `/var/www/ebq` → `/var/www/ebq`.** So the
   container always runs the host dir's code; a code deploy is "update the host dir +
@@ -50,36 +57,38 @@
 
 | Queue | Runs on | Workers | Notes |
 |-------|---------|---------|-------|
-| `interactive` | web box | supervisor `ebq-queue-interactive` (×2) | user-facing, low latency |
-| `default` | web box | supervisor `ebq-queue-general` | mail, misc; mailables (`ShouldQueue`) land here |
-| `crawl` | **worker box(es)** | docker `queue:work --queue=crawl` (×5/box) | the page-fetch pipeline (≤300s jobs) — runs on the pinned box **and every autoscaled ephemeral box** ([crawler/autoscaling.md](./crawler/autoscaling.md)) |
-| `crawl-finalize` | **pinned box only** | docker `queue:work --queue=crawl-finalize` (×1) | the long `AnalyzeSiteJob` (≤1200s) — kept off ephemeral boxes so a scale-down drain can't interrupt a finalize |
-| `sync` | **pinned box** | docker `queue:work --queue=sync` | GA/GSC sync, large imports |
+| `interactive` | box D | Horizon `supervisor-1` | user-facing, low latency |
+| `default` | box D | Horizon `supervisor-1` | mail, misc; mailables (`ShouldQueue`) land here |
+| `crawl` | box D **+ fleet nodes** | Horizon `worker-crawl` | the page-fetch pipeline (≤300s jobs) — also runs on every autoscaled ephemeral node ([crawler/autoscaling.md](./crawler/autoscaling.md)) |
+| `crawl-finalize` | **box D only** | Horizon `worker-heavy` (`redis-long`) | the long `AnalyzeSiteJob` (≤3600s) — kept off ephemeral nodes so a scale-down drain can't interrupt a finalize |
+| `sync` | **box D only** | Horizon `worker-heavy` (`redis-long`) | GA/GSC sync, large imports |
+| `content` | box D | Horizon content pool | Content Autopilot writer + images (≤900s) |
+| `link-crawl` | box D + fleet nodes | Horizon `worker-crawl` | backlink frontier |
 
-Because crawl jobs go to the `crawl` queue, **they only run on the worker box.** The
-web box never crawls.
+Since 2026-12-13 every queue is drained by `ebq-horizon-1` on box D; the old
+"web box never crawls" split is gone. Scaled-up fleet nodes add `crawl` capacity only.
 
 ## Deploying a code change
 
-> ⛔ **STAGING-FIRST POLICY (2026-07-17, operator decision).** Every change goes
-> to the **staging box first** (`sudo bash scripts/deploy-staging.sh`, QA at
-> https://staging.serfix.io — see [reference/staging.md](./reference/staging.md)),
-> and reaches production **only after explicit operator approval**. No direct
-> prod deploys, no "small fix" exceptions. The prod steps below run only
-> post-approval.
+> ⚠️ The 2026-07-17 **staging-first policy is void** — the staging box was rebuilt into
+> the Firecrawl server and then deleted. Deploys go **prod-direct**; gate risky work
+> behind a feature flag and QA on prod.
 
-1. **Both boxes** get the new code (the web box checkout *and* the worker box's
-   docker checkout — they are independent).
-2. **Run migrations once** (shared DB): `php artisan migrate --force`.
-3. **Web box:** `sudo systemctl restart php8.3-fpm` — opcache runs with
-   `opcache.validate_timestamps=0`, so a graceful reload is **not** enough; a full
-   restart rebuilds the opcache SHM (the master PID changes). Then
-   `php artisan queue:restart` for the web-box workers.
-4. **Worker box:** push the code with rsync (it's a plain dir, not a repo), clear
-   its cached config, then **stop → start** the containers so the long-running
-   `queue:work` processes reload the new classes:
+1. **Commit and push from `/var/www/ebq-dev`**, then `git pull` in `/var/www/ebq` (the
+   live, bind-mounted tree). Build assets in the dev tree — `public/build/` is tracked.
+2. **Run migrations:** `art migrate --force`.
+3. **No FPM restart.** Box D's FPM container runs `validate_timestamps=On` /
+   `revalidate_freq=2`, so the pulled code is served within ~2s. What *does* need a
+   step: `art config:cache` if `config/` or `.env` changed, `art route:cache` for
+   routes, and `art horizon:terminate` so the long-lived workers reload classes.
+   (`art` = artisan inside the live container — see `CLAUDE.local.md`.)
+4. **Any running fleet node** (only if the fleet is scaled up): push the code with
+   rsync (it's a plain dir, not a repo), clear its cached config, then **stop → start**
+   the containers so the long-running `queue:work` processes reload the new classes.
+   Usually it is simpler to let the node drain and be replaced — a new node rsyncs
+   current code at boot.
    ```bash
-   # from the web box
+   # from box D; 10.0.0.3 below was box B — substitute the node's private IP
    rsync -az --exclude='.env' --exclude='.git/' --exclude='storage/' \
      --exclude='node_modules/' --exclude='vendor/' --exclude='public/build/' \
      --exclude='bootstrap/cache/' --exclude='ebq-wordpress-plugin/' --exclude='ebq-seo-wp/' \
@@ -91,7 +100,7 @@ web box never crawls.
    # if `up -d` doesn't recreate (config unchanged), force the code reload:
    #   docker restart $(docker ps -q --filter name=ebq)
    ```
-   > ⛔ **NEVER rsync `bootstrap/cache/` to the worker box** (the exclude above is
+   > ⛔ **NEVER rsync `bootstrap/cache/` to a fleet node** (the exclude above is
    > load-bearing, not tidiness): on 2026-08-14→16 a shortened rsync shipped box A's
    > `config:cache` output — `REDIS_HOST=127.0.0.1` baked in — onto box B. The cached
    > file silently overrides `.env`, so every crawl/sync worker died on Redis
@@ -116,13 +125,13 @@ web box never crawls.
    It dispatches a no-op probe to all 7 queues; each worker answers from **inside
    its own process** with its hostname, resolved Redis/DB host, and a fingerprint
    of its `app/` + `config/` tree, compared against the dispatcher's. Expected
-   output — every row `current`, box A queues on `host.ebq.io`/redis 127.0.0.1 and
-   box B queues on `ubuntu-4gb-fsn1-3`/redis 10.0.0.2:
+   output — every row `current`, every queue answered by `serfix-d` on redis 127.0.0.1
+   (with the fleet scaled down; a scaled-up node answers `crawl` from its own hostname):
 
    | queue | worker | verdict |
    |---|---|---|
-   | interactive, default, content | host.ebq.io (local) | current |
-   | sync, crawl, crawl-finalize, link-crawl | ubuntu-4gb-fsn1-3 (worker) | current |
+   | interactive, default, content | serfix-d (local) | current |
+   | sync, crawl, crawl-finalize, link-crawl | serfix-d (local) | current |
 
    - `STALE CODE` → that worker never restarted; restart it and re-run.
    - `NO WORKER` → nothing drains that queue at all; jobs are piling up silently.
@@ -139,11 +148,12 @@ it must be restarted (or `queue:restart`-signalled) to pick up new class code.
 Compiled Blade views are re-checked by mtime, so `view:clear` + a restart is the
 safe combo for view changes.
 
-## Two-box deploy gotcha (read this)
+## Split-code deploy gotcha (still live for fleet nodes)
 
-A migration changes the **shared** schema instantly for **both** boxes. If only one
-box has the matching code, the other runs old code against the new schema. This bit
-the shared-crawl rollout:
+A migration changes the schema instantly for every process. If a **fleet node** is
+running an older rsynced copy, it runs old code against the new schema. This bit the
+shared-crawl rollout back when box B was permanent, and the same mechanism applies to
+any node that is up across a deploy:
 
 - After migrating, the worker box still ran **old** crawl code. It created
   `crawl_runs` keyed by `website_id` (the new schema keys by `crawl_site_id`), so
@@ -156,8 +166,8 @@ the shared-crawl rollout:
   Symptom: "crawls not starting" with an empty `crawl` queue and a held lock.
 
 **Rule:** for any change to a queued job's identity/serialization (constructor
-args, `uniqueId`), deploy **both** boxes together, or pause the worker box's queue
-while the schema/code is mid-migration. To clear a stuck unique lock manually
+args, `uniqueId`), make sure every running fleet node gets the code in the same
+deploy, or scale the fleet to zero while the schema/code is mid-migration. To clear a stuck unique lock manually
 (what the admin "recrawl" button does):
 
 ```php

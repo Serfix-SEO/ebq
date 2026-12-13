@@ -270,9 +270,9 @@ time with a pause to inspect output before continuing — none of these are run 
      `effectiveTier()` resolves to `'trial'` (was `'free'`).
    - For a user with an active Cashier subscription on the new `pro` Stripe price:
      resolves to the new ~$49 `pro` row's caps, not the legacy row's.
-6. **Restart PHP-FPM**: `sudo systemctl restart php8.3-fpm` (graceful reload is insufficient
-   — opcache with `validate_timestamps=0` serves stale bytecode until a full restart, per
-   `CLAUDE.local.md`). Confirm the FPM master PID changed.
+6. **No FPM restart needed** on box D — the FPM container revalidates timestamps every 2s,
+   so the edit is already live (`CLAUDE.local.md`). Rebuild the cached config/routes instead
+   if those changed: `art config:cache`, `art route:cache`.
 7. Manual smoke test in the browser (post-restart, since these are web-served):
    - `/admin/plans` — open each of the 5 new tiers' edit pages, confirm every new field
      (Team seats, Extra seat price, the 4 new `api_limits.*` fields, `scheduled_reports`

@@ -246,14 +246,13 @@ own public landing/pricing/tool pages, distinct from `/var/www/marketing`.
 
 Frontend changes need **two** cache busts on the web box — Vite output and Blade/opcache:
 
-1. **Assets:** `npm run build` → `public/build/`. (`public/build/` is **excluded from the
-   worker-box rsync** — `deployment-and-queues.md:76`; only the web box serves assets.)
-2. **PHP/opcache:** `sudo systemctl restart php8.3-fpm` — opcache runs
-   `validate_timestamps=0`, so a graceful reload is **not enough**; a full restart rebuilds
-   the SHM (master PID changes). See `CLAUDE.local.md` and
-   [../deployment-and-queues.md](../deployment-and-queues.md) (lines 66-93).
-3. **Compiled Blade views:** re-checked by mtime, but the safe combo for view changes is
-   `php artisan view:clear` **+** the FPM restart (`deployment-and-queues.md:92`).
+1. **Assets:** `npm run build` in `/var/www/ebq-dev` → `public/build/`, which is **tracked in
+   git**; commit it, then `git pull` in `/var/www/ebq`. The live tree has no `node_modules`.
+2. **PHP/opcache:** nothing to do on box D — the FPM container runs
+   `validate_timestamps=On`/`revalidate_freq=2`, so an edit is served in ~2s. (Box A needed a
+   full `systemctl restart php8.3-fpm`; that step is obsolete — `CLAUDE.local.md`.)
+3. **Compiled Blade views:** re-checked by mtime, so a view edit needs nothing; `art
+   view:clear` only if a compiled view is visibly stale.
 
 **Gotcha:** editing a `.blade.php` and seeing it work in `tinker` but **not** in the
 browser/plugin = forgot the FPM restart (opcache serves stale bytecode for any PHP the

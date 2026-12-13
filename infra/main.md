@@ -183,29 +183,38 @@ complete as of 2026-07-07 — admin panel stays English-only.
 
 ## Cross-cutting invariants & safety (never break these)
 
-1. **Production DB, no backups, binary logging off — data loss is permanent.** No
+1. **Production DB, one nightly local-only backup — treat data loss as permanent.** The
+   03:30 dump (`scripts/db/backup.sh`, `ebq-db-backup` timer, restore path proven
+   2026-12-13 — [reference/backups.md](./reference/backups.md)) sits on the same box as
+   the database, is 24h-granular, and takes an outage to restore. It is not an undo. No
    `migrate:fresh/refresh/rollback`, `db:wipe`, `ebq:demo-data` destructive modes, or raw
    `DROP/TRUNCATE` without explicit per-command confirmation. Tests must resolve to sqlite
    `:memory:` (the `TestCase` guard — do not weaken it). See `CLAUDE.md`. (Engine is
    **MariaDB 10.11** via Laravel's `mysql` driver.)
-2. **Two-box deploy in lockstep.** A shared-schema migration hits both boxes instantly; the
-   worker box runs bind-mounted code pushed by **rsync** (not git) and must be restarted.
-   Changing a queued job's identity (`uniqueId`/constructor) requires both boxes to match or
+2. **One box, two checkouts (2026-12-13).** Everything runs on box D. `/var/www/ebq` is the
+   **live** tree the app containers bind-mount — only `git pull` touches it. Do all work in
+   `/var/www/ebq-dev` and deploy by push → pull. Ephemeral fleet nodes still receive code by
+   **rsync** from `HCLOUD_WEB_BOX_IP` (`10.0.1.2`) and must be restarted to reload classes, so
+   changing a queued job's identity (`uniqueId`/constructor) still has to land on them too or
    locks leak. [deployment-and-queues.md](./deployment-and-queues.md) · live state in
    [server-deployment.md](./server-deployment.md).
-2b. **STAGING-FIRST (2026-07-17).** Every change deploys to the staging box first
-   (`scripts/deploy-staging.sh` → QA at staging.serfix.io) and goes to production
-   **only after explicit operator approval** — no direct prod deploys, no trivial-fix
-   exceptions. [reference/staging.md](./reference/staging.md).
-3. **FPM opcache `validate_timestamps=0`** → a code change needs a *full* `php8.3-fpm`
-   restart, not a reload; long-running `queue:work` needs `queue:restart` / container restart.
+2b. **No staging box.** The 2026-07-17 staging-first policy is **void** — the staging box was
+   rebuilt and then deleted. Deploys go prod-direct from `/var/www/ebq-dev`; QA on prod, and
+   gate risky work behind a feature flag instead. [reference/staging.md](./reference/staging.md).
+3. **FPM opcache no longer gates deploys — the opposite risk now.** Box D's FPM container
+   runs `validate_timestamps=On`, `revalidate_freq=2`, so a `.php` edit in the live tree is
+   served within ~2s with no restart: an uncommitted edit there *self-deploys*. Cached config
+   (`config:cache`) and routes (`route:cache`) still need an explicit rebuild, and long-running
+   workers still need `horizon:terminate`. See `CLAUDE.local.md`.
 4. **Crawler per-user scoping** — shared crawl data is exposed only through `CrawlReportService`
    (cap window + ignore/resolve overlay + read-time GSC impact). Shared findings store
    `impact = 0`. [crawler/read-path.md](./crawler/read-path.md).
-5. **PHP must be 8.3** on both boxes (8.5 breaks queued-closure serialization).
+5. **PHP must be 8.3** (8.5 breaks queued-closure serialization). Box D's *host* php is
+   **8.5** — never use it; the only 8.3 is inside `ebq-app:8.3` (wrappers `art`, `artdev`,
+   `pdev`, `composer-dev` — `CLAUDE.local.md`).
 6. **Redis is the single store for cache + all queues** (`noeviction` policy — eviction would
    drop jobs). **Don't purge the shared `sync` queue** — it carries unrelated GA/GSC jobs.
-7. **Use `/root/.ssh/id_ed25519_worker`** for the worker box — never repurpose other
+7. **Use `/root/.ssh/id_ed25519_worker`** for ephemeral fleet nodes — never repurpose other
    services' credentials.
 8. **Use the code-review-graph MCP tools first** for exploration (per `CLAUDE.md`).
 9. **Client-facing copy: never expose internal state or plumbing.** No "cached" /
@@ -286,6 +295,39 @@ known gaps were flagged during the sweep:
 ---
 
 ## Knowledge changelog
+
+- **2026-12-13 — Engineering moved onto box D; the box-A-era deploy docs were wrong in
+  the dangerous direction.** With box A deleted, the working checkout and tooling now live
+  on box D: `/var/www/ebq-dev` (clone + `composer install` + `npm install`, vite build
+  verified) is where editing, testing, committing and pushing happen, and `/var/www/ebq`
+  stays the live bind-mounted tree that only `git pull` touches. Box D's host php is **8.5**
+  (Ubuntu 26.04 ships no 8.3) so php runs inside `ebq-app:8.3` via wrappers
+  `art`/`artdev`/`pdev`/`composer-dev`; `claude` + `npm` installed on the host.
+  ⚠️ **The opcache invariant inverted.** Box A ran `validate_timestamps=0`, so a code change
+  needed a full `systemctl restart php8.3-fpm` and a reload was useless. Box D's FPM
+  container runs `validate_timestamps=On`/`revalidate_freq=2` — edits are served in ~2s with
+  no restart, so an uncommitted edit in the live tree **self-deploys**. That is the whole
+  reason for a separate dev tree, and 11 docs were still instructing the old restart.
+  ⚠️ `artdev`/`pdev` use the dev tree's `.env`, which is a **copy of production's** — the dev
+  tree is isolated in code, not in data.
+  Measuring box D also contradicted several long-standing doc claims: MariaDB is **11.8.6**
+  (not 10.11), the live schema is **`ebq_v2`** (not `ebq`), `innodb_buffer_pool_size` is
+  **24G** (not 2G), **`log_bin` is enabled** (box A had binlog off — PITR between nightly
+  dumps is now at least possible), and Redis runs **`appendonly no`** with no `maxmemory`
+  (the AOF claim was wrong; `noeviction` holds by default, not by config).
+  Rewritten: [server-deployment.md](./server-deployment.md) (full live inventory),
+  [deployment-and-queues.md](./deployment-and-queues.md) (one-box topology, queue table,
+  deploy steps), `CLAUDE.local.md`, plus corrected lines in
+  [crawler/operations.md](./crawler/operations.md),
+  [frontend/README.md](./frontend/README.md),
+  [frontend/i18n-and-rtl.md](./frontend/i18n-and-rtl.md),
+  [content-autopilot/product-billing.md](./content-autopilot/product-billing.md),
+  `serverclaudeinstructions.md` and `docs/smoke-tests/02-ke-backlinks-sync.md`.
+  **Still stale:** dated incident narratives across ~14 infra docs still name box A/B in
+  past tense (fine), but the *current-state* lines in
+  [crawler/autoscaling.md](./crawler/autoscaling.md),
+  [reference/configuration.md](./reference/configuration.md) and
+  [content-autopilot/README.md](./content-autopilot/README.md) have not been re-verified.
 
 - **2026-12-13 — Boxes A, B and the Firecrawl box decommissioned; box D is the
   whole estate.** Verified first that nothing depended on them: every DNS record
@@ -1249,8 +1291,8 @@ known gaps were flagged during the sweep:
   hamburger + slide-down panel, `md:hidden` throughout (matching the desktop nav's
   `md:flex` exactly — a mismatched breakpoint reopens the same gap). Verified visually
   via headless Chrome at a 390×844 viewport. Deployed: `npm run build` +
-  `systemctl restart php8.3-fpm` (opcache SHM, full restart required — see
-  CLAUDE.local.md). Details: [frontend/README.md](./frontend/README.md) § Mobile nav.
+  `systemctl restart php8.3-fpm` (box-A-era step: opcache SHM needed a full restart *then*;
+  box D no longer does — see CLAUDE.local.md). Details: [frontend/README.md](./frontend/README.md) § Mobile nav.
 - **2026-07-07 (automatic crawl-completion email)** — Every clean crawl completion now
   auto-emails each subscriber website's owner the same crawl-issues report the admin
   Marketing panel sends manually (`CrawlReportMail`), via new `SendCrawlReportEmailsJob`

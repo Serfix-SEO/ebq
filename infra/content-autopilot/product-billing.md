@@ -171,7 +171,8 @@ gate); `PublicOnboarding::dehydrate()` persists `wizardStep` for reload-resume.
 ## Rollout (PROD — DONE 2026-07-20)
 
 Prod runs on LIVE Stripe; staging has NO live Stripe keys (test-mode only).
-Go-live steps executed (repeat pattern for future content deploys):
+Go-live steps **as executed on 2026-xx (box A + box B topology, now gone)** — kept as the
+record of what shipped; for today's procedure see `CLAUDE.local.md`:
 1. Merge `staging`→`main` (ff), push.
 2. Box A: `migrate --force` (additive) + `db:seed --class=PlanSeeder` (idempotent)
    + `config/route/view:clear` (NEVER `optimize` — cached-config landmine) +

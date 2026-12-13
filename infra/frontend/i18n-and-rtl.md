@@ -90,9 +90,9 @@ chain multiple requests, reset with a literal `app()->setLocale('en')`, never
    recurring mistranslations, acronym/brand-name reclobbering) and the fixes for each.
 4. `npm run build` — Tailwind only ships classes it sees referenced at build time; a stale
    build silently no-ops any RTL class added since the last build.
-5. `php artisan view:clear` + full `php8.3-fpm` **restart** (not reload — opcache
-   `validate_timestamps=0`) + `horizon:terminate` + rsync-deploy to the worker box + restart
-   its containers.
+5. Commit `public/build/` (it is tracked), `git pull` in `/var/www/ebq`, then
+   `art horizon:terminate` for the queued mailables. No FPM restart and no worker-box rsync —
+   one box since 2026-12-13 (`CLAUDE.local.md`).
 
 ## Known remaining gaps
 
