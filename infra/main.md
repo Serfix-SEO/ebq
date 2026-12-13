@@ -287,6 +287,28 @@ known gaps were flagged during the sweep:
 
 ## Knowledge changelog
 
+- **2026-12-13 — Boxes A, B and the Firecrawl box decommissioned; box D is the
+  whole estate.** Verified first that nothing depended on them: every DNS record
+  already pointed at box D, box B had 0 containers and 0 workers (its 1,041 daily
+  "hits" are `/HNAP1/` scanner noise), and every schema on box A existed on box D
+  with equal or more tables. Three live references had to be cleared first:
+  - `CRAWLER_EGRESS_IP` still advertised **box B** to clients as the IP to
+    whitelist for our crawler (`SiteHealthStats:98` renders it), while crawling
+    actually egresses from box D — so the value we published was already wrong.
+    Now `49.12.86.167`.
+  - `HCLOUD_WEB_BOX_IP=10.0.0.2` is the rsync source new fleet nodes pull code and
+    the worker `.env` from at boot (`WorkerFleetService:157`) — deleting box A
+    without repointing it to `10.0.1.2` would have left the next spawned node with
+    no code and no secrets.
+  - A `worker_nodes` row pinned to `10.0.0.3`, `last_seen_at` **2026-06-17**,
+    `is_pinned=1` — six months cold and still claiming to be fleet capacity.
+  Firecrawl was `FIRECRAWL_ENABLED=true` and answering on `:3002` with **zero**
+  calls in the prod log — configured, billed and unused; disabled, then deleted.
+  ⚠️ Box A held files that existed nowhere else — `/root/autoseo` (no git remote)
+  and the untracked `CLIENT_VALUE_SURFACING_PLAN.md`. Both copied to box D
+  (`/root/from-box-a/`) before deletion. Check for non-git files before destroying
+  any box; the git-backed trees were safe, the loose ones were not.
+
 - **2026-09-30 — `meet.ebq.io` retired** (owner: "we don't need meet"). It was
   already down — DNS → box D, no meet vhost there, jitsi running on box A where
   nothing resolves, bookings dead since June. jicofo + videobridge stopped and
